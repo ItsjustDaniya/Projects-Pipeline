@@ -338,6 +338,59 @@ def _fmt_date(s: pd.Series) -> pd.Series:
     return d.dt.strftime("%Y-%m-%d")
 
 
+def resolve_tracker_au_types(full: pd.DataFrame, roster: pd.DataFrame) -> pd.DataFrame:
+    """Fill missing AU types using unambiguous student + batch roster matches."""
+    full = full.copy()
+    allowed = {"full ds": "Full DS", "advantage": "Advantage",
+               "advantage plus": "Advantage Plus", "other": "Other"}
+
+    def canonical(value):
+        return allowed.get(str(value).strip().lower(), "Unknown")
+
+    def uid(value):
+        return re.sub(r"\.0$", "", str(value).strip())
+
+    def batch_key(value):
+        return re.sub(r"\s+", " ", str(value).strip().lower())
+
+    exact, normalized = {}, {}
+    if {"user_id", "batch", "au_type", "course_structure_id"} <= set(roster.columns):
+        for row in roster.itertuples(index=False):
+            kind = canonical(row.au_type)
+            if kind == "Unknown" or pd.isna(row.user_id):
+                continue
+            cs = pd.to_numeric(row.course_structure_id, errors="coerce")
+            if cs in TRACKER_SS_STRUCTURES:
+                module = TRACKER_SS_MODULE
+            elif cs in TRACKER_SQL_STRUCTURES:
+                module = TRACKER_SQL_MODULE
+            else:
+                continue
+            key = (uid(row.user_id), module)
+            exact.setdefault((*key, batch_key(row.batch)), set()).add(kind)
+            label = normalize_batch_name(row.batch)
+            if label != "Unknown Batch":
+                normalized.setdefault((*key, label), set()).add(kind)
+
+    recovered = 0
+    values = []
+    for row in full[["user_id", "Module_name", "Batch", "au_type"]].itertuples(index=False, name=None):
+        user, module, batch, current = row
+        kind = canonical(current)
+        if kind == "Unknown" and not pd.isna(user):
+            key = (uid(user), module)
+            matches = exact.get((*key, batch_key(batch)), set())
+            if not matches:
+                matches = normalized.get((*key, normalize_batch_name(batch)), set())
+            if len(matches) == 1:
+                kind = next(iter(matches))
+                recovered += 1
+        values.append(kind)
+    full["au_type"] = values
+    log(f"AU type audit: recovered={recovered:,}; remaining Unknown={values.count('Unknown'):,}")
+    return full
+
+
 def build_tracker_raw(random_df: pd.DataFrame, fixed_df: pd.DataFrame,
                       roster: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """Rebuild the tracker's Raw - SS / Raw -SQL (cols A:T): one row per student x project
@@ -415,6 +468,7 @@ def build_tracker_raw(random_df: pd.DataFrame, fixed_df: pd.DataFrame,
         r["au_type"].fillna("Unknown") if "au_type" in r.columns else "Unknown"
     )
     full = pd.concat([out, nulls], ignore_index=True)
+    full = resolve_tracker_au_types(full, roster)
     full = full.astype(object).where(full.notna(), "null")
     full = full.sort_values(["Batch", "user_id"], kind="stable")
     # Preserve the original source names in A and the existing au_type in T.
