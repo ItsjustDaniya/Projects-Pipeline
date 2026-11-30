@@ -11,7 +11,7 @@ Runs from GitHub Actions. Each run:
   2. Reads the student master data from a Google Sheet.
   3. Builds tabs: Raw_SS, Raw_SQL, Both_Cleared, Batch_Summary, Groomer, Master, _Refresh_Log,
      Tracker_Raw_SS + Tracker_Raw_SQL (A:S base columns, plus au_type in source column T).
-     The final tracker imports column T after its helper columns.
+     The final tracker imports column T after its helper columns; U contains the normalized batch label.
   4. Overwrites those tabs in the output Google Sheet (Looker Studio reads from it).
 
 Secrets (only these two come from GitHub secrets):
@@ -82,6 +82,26 @@ def log(msg: str) -> None:
 def norm_col(c: str) -> str:
     """'User ID' -> 'user_id', 'Submission Time 1' -> 'submission_time_1'."""
     return re.sub(r"[^0-9a-z]+", "_", str(c).strip().lower()).strip("_")
+
+
+def normalize_batch_name(batch):
+    """Derive a tracker label without requiring a hyphen in the source title."""
+    if pd.isna(batch):
+        return "Unknown Batch"
+    text = re.sub(r"[-–—_/]+", " ", str(batch).strip())
+    months = ("January February March April May June July August September October November December").split()
+    month_map = {m[:3].lower(): m for m in months}
+    pattern = "|".join(months + ["Sept"] + [m[:3] for m in months])
+    match = re.search(rf"\b({pattern})\b\s*(?:([AB])\b\s*)?((?:20\d{{2}})|\d{{2}})\b", text, re.I)
+    if not match:
+        return "Unknown Batch"
+    month, section, year = match.groups()
+    prefix = ""
+    if re.search(r"\badvantage\s*(?:plus\b|\+)", text, re.I):
+        prefix = "Advantage Plus "
+    elif re.search(r"\badvantage\b", text, re.I):
+        prefix = "Advantage "
+    return f"{prefix}{month_map[month[:3].lower()]}{(' ' + section.upper()) if section else ''} {('20' + year) if len(year) == 2 else year}"
 
 
 # --------------------------------------------------------------------------- Metabase
@@ -397,9 +417,17 @@ def build_tracker_raw(random_df: pd.DataFrame, fixed_df: pd.DataFrame,
     full = pd.concat([out, nulls], ignore_index=True)
     full = full.astype(object).where(full.notna(), "null")
     full = full.sort_values(["Batch", "user_id"], kind="stable")
+    # Preserve the original source names in A and the existing au_type in T.
+    # The destination tracker can import the normalized label from source U.
+    full["batch_label"] = full["Batch"].map(normalize_batch_name)
+    unknown = full.loc[full["batch_label"].eq("Unknown Batch")]
+    log(f"Batch validation: {len(full):,} rows; {len(unknown):,} unknown")
+    for batch, group in unknown.groupby("Batch", dropna=False):
+        log(f"WARNING: Unrecognized batch {batch!r}: {len(group):,} rows")
+
     return {
-        "Tracker_Raw_SS": full[full["Module_name"] == TRACKER_SS_MODULE][TRACKER_HEADERS],
-        "Tracker_Raw_SQL": full[full["Module_name"] == TRACKER_SQL_MODULE][TRACKER_HEADERS],
+        "Tracker_Raw_SS": full[full["Module_name"] == TRACKER_SS_MODULE][TRACKER_HEADERS + ["batch_label"]],
+        "Tracker_Raw_SQL": full[full["Module_name"] == TRACKER_SQL_MODULE][TRACKER_HEADERS + ["batch_label"]],
     }
 
 
